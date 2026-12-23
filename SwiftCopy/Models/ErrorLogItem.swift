@@ -1,6 +1,6 @@
 import Foundation
 
-struct ErrorLogItem: Identifiable, Equatable {
+nonisolated struct ErrorLogItem: Identifiable, Equatable, Sendable {
     let id = UUID()
     let date: Date
     let message: String

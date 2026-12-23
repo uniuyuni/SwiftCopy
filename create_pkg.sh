@@ -1,4 +1,7 @@
 #!/bin/bash
+# Builds SwiftCopy_Installer.pkg. The version comes from the Xcode project.
+set -euo pipefail
+cd "$(dirname "$0")"
 
 APP_NAME="SwiftCopy"
 BUILD_DIR="./build_pkg_root"
@@ -11,53 +14,25 @@ echo "🛠  Building SwiftCopy for Release..."
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR"
 
-# Build into a temporary directory
-# We pipe output to get warnings but suppress standard log spam if possible.
-# Using a temp file to capture exit code because of pipe
-set -o pipefail
-xcodebuild -scheme SwiftCopy -configuration Release -derivedDataPath ./build_temp -quiet 2>&1 | grep -v "dyld" | grep -v "ld: warning"
-BUILD_STATUS=$?
+rm -f "$OUTPUT_PKG" "SwiftCopy_Component.pkg" components.plist
+trap 'rm -rf ./build_temp "$BUILD_DIR" SwiftCopy_Component.pkg components.plist' EXIT
 
-if [ $BUILD_STATUS -ne 0 ]; then
-    echo "❌ Build failed with exit code $BUILD_STATUS"
-    exit 1
-fi
-set +o pipefail
+xcodebuild -scheme SwiftCopy -configuration Release -derivedDataPath ./build_temp -quiet 2>&1 \
+    | { grep -v -e "dyld" -e "ld: warning" || true; }
 
-# Find the app
-SOURCE_APP=$(find ./build_temp/Build/Products/Release -name "$APP_NAME.app" -maxdepth 1 | head -n 1)
-
-if [ -z "$SOURCE_APP" ]; then
-    echo "❌ Build failed: Could not find $APP_NAME.app"
+SOURCE_APP="./build_temp/Build/Products/Release/$APP_NAME.app"
+if [ ! -d "$SOURCE_APP" ]; then
+    echo "❌ Build failed: $SOURCE_APP not found"
     exit 1
 fi
 
 # Copy app to build root
 cp -R "$SOURCE_APP" "$BUILD_DIR/"
 
-# UPDATE Version in built Info.plist using PlistBuddy (Safe Update)
-TARGET_PLIST="$BUILD_DIR/$APP_NAME.app/Contents/Info.plist"
-SOURCE_PLIST="$SOURCE_APP/Contents/Info.plist"
-
-if [ -f "SwiftCopy/Info.plist" ]; then
-    echo "⚠️  Updating version in Info.plist to 3.2..."
-    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 3.2" "$TARGET_PLIST"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 3.2" "$TARGET_PLIST"
-    
-    # Also update source so "Extract Version" below reads correct value
-    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 3.2" "$SOURCE_PLIST"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 3.2" "$SOURCE_PLIST"
-
-    # Re-sign the app because we modified Info.plist
-    echo "🔑 Re-signing app to fix validity..."
-    # IMPORTANT: Must preserve entitlements (App Groups, Sandbox) for Extension to work!
-    codesign --force --deep --sign - --preserve-metadata=identifier,entitlements,flags "$BUILD_DIR/$APP_NAME.app"
-fi
-
-
+codesign --verify --deep "$BUILD_DIR/$APP_NAME.app"
 
 # 2. Extract Version
-VERSION=$(defaults read "$(pwd)/$SOURCE_APP/Contents/Info.plist" CFBundleShortVersionString)
+VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$BUILD_DIR/$APP_NAME.app/Contents/Info.plist")
 echo "   App Version: $VERSION"
 
 # 2b. Generate Component Plist (Disable Relocation)
@@ -100,22 +75,10 @@ pkgbuild --root "$BUILD_DIR" \
          --scripts ./pkg_scripts \
          "SwiftCopy_Component.pkg"
 
-if [ $? -ne 0 ]; then
-    echo "❌ pkgbuild failed."
-    exit 1
-fi
-
 echo "📦 Building Distribution Package..."
 
 # Synthesize distribution package (Standard macOS Installer)
 productbuild --package "SwiftCopy_Component.pkg" \
              "$OUTPUT_PKG"
 
-# 4. Cleanup
-echo "🧹 Cleaning up..."
-rm -rf ./build_temp
-rm -rf "$BUILD_DIR"
-rm -f "SwiftCopy_Component.pkg"
-rm -f components.plist
-
-echo "🎉 Package Created: $OUTPUT_PKG"
+echo "🎉 Package Created: $OUTPUT_PKG ($VERSION)"

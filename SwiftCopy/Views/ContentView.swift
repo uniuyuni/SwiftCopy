@@ -38,10 +38,16 @@ struct ContentView: View {
         .onOpenURL { url in
             handleURL(url)
         }
+        .alert(isPresented: Binding(
+            get: { viewModel.alertMessage != nil },
+            set: { if !$0 { viewModel.alertMessage = nil } }
+        )) {
+            Alert(title: Text("SwiftCopy"), message: Text(viewModel.alertMessage ?? ""))
+        }
     }
     
     private func handleURL(_ url: URL) {
-        guard url.scheme == "swiftcopy" else { return }
+        guard url.scheme == "swiftcopy", !viewModel.isCopying else { return }
         
         var path: String?
         if let components = URLComponents(url: url, resolvingAgainstBaseURL: true),

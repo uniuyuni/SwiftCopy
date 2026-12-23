@@ -7,3 +7,4 @@
 build_*
 test_*
 *.app
+xcuserdata/

@@ -1,100 +1,97 @@
 import Foundation
 import CryptoKit
 
-class DateComparator {
-    static func compare(source: FileItem, destRoot: URL) -> ComparisonStatus {
-         return .skip // Placeholder
+nonisolated enum DateComparator {
+    struct Result: Equatable {
+        let status: ComparisonStatus
+        /// Why the status is `.error`.
+        let message: String?
+
+        static func ok(_ status: ComparisonStatus) -> Result { Result(status: status, message: nil) }
+        static func error(_ message: String) -> Result { Result(status: .error, message: message) }
     }
-    
-    static func compare(source: FileItem, destPath: URL, rule: OverwriteRule = .ifNewer, compareByHash: Bool = false) -> ComparisonStatus {
-        let fileManager = FileManager.default
-        
-        // Check if dest exists
-        if !fileManager.fileExists(atPath: destPath.path) {
-            return .add // New file
+
+    /// Tolerance for file system timestamp granularity (HFS+, APFS, FAT32) and copy delays.
+    static let tolerance: TimeInterval = 2.0
+
+    static func compare(source: FileItem, destPath: URL, rule: OverwriteRule = .ifNewer, compareByHash: Bool = false) -> Result {
+        if let scanError = source.scanError { return .error(scanError) }
+
+        let destKind: FileItem.Kind
+        do {
+            guard let kind = try FileScanner.kind(at: destPath) else { return .ok(.add) }
+            destKind = kind
+        } catch {
+            return .error("Cannot read destination: \(error.localizedDescription)")
         }
-        
-        // If exists, check rule
+        guard destKind == source.kind else {
+            return .error("Type mismatch: source is \(describe(source.kind)), destination is \(describe(destKind))")
+        }
+        // Folders are containers: their own date/size says nothing about their contents.
+        if source.kind == .directory { return .ok(.skip) }
+
         switch rule {
-        case .always:
-            return .update
-        case .never:
-            return .skip
-        case .ifNewer:
-            // Continue to check
-            break
+        case .always: return .ok(.update)
+        case .never: return .ok(.skip)
+        case .ifNewer: break
         }
-        
-        // Get dest attributes info
+
         do {
-            let attributes = try fileManager.attributesOfItem(atPath: destPath.path)
-            let destDate = attributes[.modificationDate] as? Date ?? Date.distantPast
-            let destSize = attributes[.size] as? Int64 ?? -1
-            
-            // HASH COMPARISON MODE
             if compareByHash {
-                // 1. Fast check: Size
-                if source.size != destSize {
-                     return .update
-                }
-                
-                // 2. Slow check: Hash
-                if let sourceHash = calculateHash(url: source.url),
-                   let destHash = calculateHash(url: destPath) {
-                    if sourceHash != destHash {
-                        return .update
-                    } else {
-                        return .skip // Same content
-                    }
-                } else {
-                    // Fallback if hash fetch fails (e.g. permission)
-                    // Treat as update to be safe? Or fallback to date?
-                    // Let's fallback to date if hash fails, or just return .error?
-                    // Safe approach: Update if we can't verify they are same.
-                    return .update 
-                }
+                return .ok(try sameContent(source: source, dest: destPath) ? .skip : .update)
             }
-            
-            // DATE COMPARISON MODE (Default)
-            
-            // We add a small tolerance (e.g. 2 seconds) to handle file system differences (HFS+ vs APFS vs FAT32)
-            // and copy delays.
-            let tolerance: TimeInterval = 2.0
-            
-            if source.modificationDate.timeIntervalSinceReferenceDate > destDate.timeIntervalSinceReferenceDate + tolerance {
-                return .update
-            } else if abs(source.modificationDate.timeIntervalSinceReferenceDate - destDate.timeIntervalSinceReferenceDate) <= tolerance {
-                return .skip
-            } else {
-                return .skip // Dest is newer
-            }
-            
+            let destDate = try destModificationDate(destPath, kind: destKind)
+            return .ok(source.modificationDate.timeIntervalSince(destDate) > tolerance ? .update : .skip)
         } catch {
-            print("Error getting attributes for dest: \(error)")
-            return .error // Or treat as missing?
+            return .error("Cannot compare: \(error.localizedDescription)")
         }
     }
-    
-    private static func calculateHash(url: URL) -> String? {
-        do {
-            let fileHandle = try FileHandle(forReadingFrom: url)
-            defer { try? fileHandle.close() }
-            
-            var hasher = SHA256()
-            while autoreleasepool(invoking: {
-                let data = fileHandle.readData(ofLength: 1024 * 1024) // 1MB chunks
-                if !data.isEmpty {
-                    hasher.update(data: data)
-                    return true
-                }
-                return false
-            }) {}
-            
-            let digest = hasher.finalize()
-            return digest.compactMap { String(format: "%02x", $0) }.joined()
-        } catch {
-            print("Hash calculation failed for \(url.path): \(error)")
-            return nil
+
+    private static func describe(_ kind: FileItem.Kind) -> String {
+        switch kind {
+        case .file: return "a file"
+        case .directory: return "a folder"
+        case .package: return "a package"
+        case .symlink: return "a symbolic link"
         }
+    }
+
+    private static func destModificationDate(_ url: URL, kind: FileItem.Kind) throws -> Date {
+        if kind == .package { return try FileScanner.packageStats(url).0 }
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard let date = attrs[.modificationDate] as? Date else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        return date
+    }
+
+    private static func sameContent(source: FileItem, dest: URL) throws -> Bool {
+        let fm = FileManager.default
+        switch source.kind {
+        case .symlink:
+            return try fm.destinationOfSymbolicLink(atPath: source.url.path) == fm.destinationOfSymbolicLink(atPath: dest.path)
+        case .package:
+            // Packages are compared by total size and latest date (hashing every member is not done).
+            let (destDate, destSize) = try FileScanner.packageStats(dest)
+            return source.size == destSize && source.modificationDate.timeIntervalSince(destDate) <= tolerance
+        case .file:
+            let destSize = (try fm.attributesOfItem(atPath: dest.path)[.size] as? NSNumber)?.int64Value
+            if destSize != source.size { return false }
+            return try hash(source.url) == hash(dest)
+        case .directory:
+            return true
+        }
+    }
+
+    static func hash(_ url: URL) throws -> SHA256.Digest {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk: Data? = try autoreleasepool { try handle.read(upToCount: 1024 * 1024) }
+            guard let data = chunk, !data.isEmpty else { break }
+            hasher.update(data: data)
+        }
+        return hasher.finalize()
     }
 }

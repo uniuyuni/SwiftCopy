@@ -2,7 +2,7 @@ import Foundation
 import Combine
 import SwiftUI
 
-enum OverwriteRule: String, CaseIterable, Identifiable {
+nonisolated enum OverwriteRule: String, CaseIterable, Identifiable, Sendable {
     case ifNewer = "If Newer"
     case always = "Always"
     case never = "Never"

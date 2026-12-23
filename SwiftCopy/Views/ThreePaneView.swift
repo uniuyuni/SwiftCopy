@@ -71,24 +71,6 @@ struct ThreePaneView: View {
                 .background(Color(NSColor.controlBackgroundColor))
         }
     }
-    
-    private func handleDrop(providers: [NSItemProvider], isSource: Bool) -> Bool {
-        guard let provider = providers.first else { return false }
-        
-        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { (item, error) in
-            if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
-                DispatchQueue.main.async {
-                    if isSource {
-                        viewModel.sourcePath = url
-                    } else {
-                        viewModel.destPath = url
-                    }
-                    viewModel.scan()
-                }
-            }
-        }
-        return true
-    }
 }
 
 struct StatusBarView: View {
@@ -110,6 +92,13 @@ struct StatusBarView: View {
                     Image(systemName: "arrow.triangle.2.circlepath")
                     Text("\(viewModel.updateCount) to Update")
                 }
+            }
+            if viewModel.errorCount > 0 {
+                HStack(spacing: 4) {
+                    Image(systemName: "exclamationmark.triangle")
+                    Text("\(viewModel.errorCount) Errors")
+                }
+                .foregroundColor(.red)
             }
         }
         .font(.caption)
@@ -162,7 +151,7 @@ struct UnifiedRowView: View {
             .frame(maxWidth: .infinity)
             .contentShape(Rectangle())
             .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-                handleDrop(providers: providers, isSource: true)
+                viewModel.acceptDrop(providers, isSource: true)
             }
             
             Divider()
@@ -226,27 +215,9 @@ struct UnifiedRowView: View {
                     .frame(maxWidth: .infinity)
                     .contentShape(Rectangle())
                     .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-                        handleDrop(providers: providers, isSource: false)
+                        viewModel.acceptDrop(providers, isSource: false)
                     }
             }
         }
-    }
-    
-    private func handleDrop(providers: [NSItemProvider], isSource: Bool) -> Bool {
-        guard let provider = providers.first else { return false }
-        
-        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { (item, error) in
-            if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
-                DispatchQueue.main.async {
-                    if isSource {
-                        viewModel.sourcePath = url
-                    } else {
-                        viewModel.destPath = url
-                    }
-                    viewModel.scan()
-                }
-            }
-        }
-        return true
     }
 }

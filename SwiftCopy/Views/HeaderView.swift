@@ -11,8 +11,9 @@ struct HeaderView: View {
                 viewModel.selectSource()
             }
             .help(viewModel.sourcePath?.path ?? "")
+            .disabled(viewModel.isCopying)
             .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-                handleDrop(providers: providers, isSource: true)
+                viewModel.acceptDrop(providers, isSource: true)
             }
             
             // Dest
@@ -20,8 +21,9 @@ struct HeaderView: View {
                 viewModel.selectDest()
             }
             .help(viewModel.destPath?.path ?? "")
+            .disabled(viewModel.isCopying)
             .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-                handleDrop(providers: providers, isSource: false)
+                viewModel.acceptDrop(providers, isSource: false)
             }
             
             // Search & Refresh
@@ -44,7 +46,7 @@ struct HeaderView: View {
             Button("Start Copy") {
                 viewModel.startCopy()
             }
-            .disabled(viewModel.sourcePath == nil || viewModel.destPath == nil || viewModel.isScanning || viewModel.isCopying)
+            .disabled(!viewModel.canStartCopy)
             
             if !viewModel.errorLog.isEmpty {
                 Button(action: {
@@ -52,7 +54,7 @@ struct HeaderView: View {
                 }) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundColor(.red)
-                    Text("\(viewModel.errorLog.count) Errors")
+                    Text("\(viewModel.errorLog.count) Issues")
                 }
                 .sheet(isPresented: $viewModel.showErrorLog) {
                     ErrorLogView(viewModel: viewModel)
@@ -60,23 +62,5 @@ struct HeaderView: View {
             }
         }
         .padding()
-    }
-    
-    private func handleDrop(providers: [NSItemProvider], isSource: Bool) -> Bool {
-        guard let provider = providers.first else { return false }
-        
-        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { (item, error) in
-            if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
-                DispatchQueue.main.async {
-                    if isSource {
-                        viewModel.sourcePath = url
-                    } else {
-                        viewModel.destPath = url
-                    }
-                    viewModel.scan()
-                }
-            }
-        }
-        return true
     }
 }

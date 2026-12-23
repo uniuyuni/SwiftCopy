@@ -1,52 +1,27 @@
 #!/bin/bash
+# Builds SwiftCopy.app (with the Finder extension) into the project folder.
+# The version comes from MARKETING_VERSION / CURRENT_PROJECT_VERSION in the Xcode project.
+set -euo pipefail
+cd "$(dirname "$0")"
 
 APP_NAME="SwiftCopy"
-BUILD_DIR="./build_root"
+DERIVED="./build_temp"
+trap 'rm -rf "$DERIVED"' EXIT
 
-echo "🚀 Building $APP_NAME with Xcodebuild..."
+echo "🚀 Building $APP_NAME with xcodebuild..."
+rm -rf "$DERIVED"
+xcodebuild -scheme SwiftCopy -configuration Release -derivedDataPath "$DERIVED" -quiet 2>&1 \
+    | { grep -v -e "dyld" -e "ld: warning" || true; }
 
-# Clean previous build
-rm -rf "$BUILD_DIR"
-mkdir -p "$BUILD_DIR"
-
-# Build using Xcodebuild (Supports AppIcon & FinderExtension)
-set -o pipefail
-xcodebuild -scheme SwiftCopy -configuration Release -derivedDataPath ./build_temp -quiet 2>&1 | grep -v "dyld" | grep -v "ld: warning"
-BUILD_STATUS=$?
-
-if [ $BUILD_STATUS -ne 0 ]; then
-    echo "❌ Build failed with exit code $BUILD_STATUS"
-    exit 1
-fi
-set +o pipefail
-
-# Find the app
-SOURCE_APP=$(find ./build_temp/Build/Products/Release -name "$APP_NAME.app" -maxdepth 1 | head -n 1)
-
-if [ -z "$SOURCE_APP" ]; then
-    echo "❌ Build failed: Could not find $APP_NAME.app"
+SOURCE_APP="$DERIVED/Build/Products/Release/$APP_NAME.app"
+if [ ! -d "$SOURCE_APP" ]; then
+    echo "❌ Build failed: $SOURCE_APP not found"
     exit 1
 fi
 
-echo "✅ Build Successful!"
-
-# Copy app to current directory
-rm -rf "$APP_NAME.app"
+rm -rf "./$APP_NAME.app"
 cp -R "$SOURCE_APP" "./"
+codesign --verify --deep "./$APP_NAME.app"
 
-# Inject Info.plist to fix version (Same logic as create_pkg.sh)
-if [ -f "SwiftCopy/Info.plist" ]; then
-    echo "⚠️  Updating Info.plist version..."
-    TARGET_PLIST="./$APP_NAME.app/Contents/Info.plist"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 3.1" "$TARGET_PLIST"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 3.1" "$TARGET_PLIST"
-    
-    echo "🔑 Re-signing app..."
-    codesign --force --deep --sign - --preserve-metadata=identifier,entitlements,flags "./$APP_NAME.app"
-fi
-
-# Cleanup
-rm -rf ./build_temp
-rm -rf "$BUILD_DIR"
-
-echo "🎉 Done! $APP_NAME.app is ready."
+VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "./$APP_NAME.app/Contents/Info.plist")
+echo "🎉 Done! $APP_NAME.app $VERSION is ready."

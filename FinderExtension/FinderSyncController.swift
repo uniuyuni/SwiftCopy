@@ -31,7 +31,7 @@ class FinderSyncController: FIFinderSync {
     }
 
     override var toolbarItemImage: NSImage {
-        return NSImage(named: NSImage.cautionName)! // Placeholder
+        return NSImage(named: NSImage.cautionName) ?? NSImage() // Placeholder
     }
 
     override func menu(for menuKind: FIMenuKind) -> NSMenu? {
@@ -80,12 +80,16 @@ class FinderSyncController: FIFinderSync {
                 if let error = error {
                     NSLog("Failed to open URL: %@", error.localizedDescription)
                     // Fallback to generic open if specific launch fails
-                    NSWorkspace.shared.open(url)
+                    if !NSWorkspace.shared.open(url) {
+                        NSLog("Fallback open also failed for %@", url.absoluteString)
+                    }
                 }
             }
         } else {
             // Fallback if app not found by ID (e.g. not registered yet)
-            NSWorkspace.shared.open(url)
+            if !NSWorkspace.shared.open(url) {
+                NSLog("SwiftCopy app not found; could not open %@", url.absoluteString)
+            }
         }
     }
 

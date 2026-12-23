@@ -4,9 +4,14 @@
 APP_PATH="/Applications/SwiftCopy.app"
 EXT_PATH="$APP_PATH/Contents/PlugIns/FinderExtension.appex"
 
-# Register the extension
+# Register the extension. A failure is reported in the install log but does not fail the
+# install: the app works without the Finder menu.
 if [ -e "$EXT_PATH" ]; then
-    /usr/bin/pluginkit -a "$EXT_PATH"
+    if ! /usr/bin/pluginkit -a "$EXT_PATH"; then
+        echo "SwiftCopy: WARNING: could not register the Finder extension ($EXT_PATH)" >&2
+    fi
+else
+    echo "SwiftCopy: WARNING: Finder extension not found at $EXT_PATH" >&2
 fi
 
 exit 0

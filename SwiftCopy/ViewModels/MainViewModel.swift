@@ -3,8 +3,9 @@ import SwiftUI
 import Combine
 
 class MainViewModel: ObservableObject {
-    @Published var sourcePath: URL?
-    @Published var destPath: URL?
+    // Changing either folder drops the previous scan, so a stale list can never be copied.
+    @Published var sourcePath: URL? { didSet { if sourcePath != oldValue { invalidateScan() } } }
+    @Published var destPath: URL? { didSet { if destPath != oldValue { invalidateScan() } } }
     @Published var sourceFiles: [FileItem] = []
     @Published var comparisonResults: [UUID: ComparisonStatus] = [:] // Map FileItem ID to status
     @Published var destFileOverrides: [UUID: FileItem] = [:] // Map FileItem ID to overridden destination file (for date display)
@@ -14,50 +15,57 @@ class MainViewModel: ObservableObject {
     @Published var currentFile: String = ""
     @Published var transferSpeed: Double = 0.0 // MB/s
     @Published var timeRemaining: TimeInterval = 0.0 // Seconds
-    
+
     @Published var sourceFilesCount: Int = 0
     @Published var destFilesCount: Int = 0
     @Published var addCount: Int = 0
     @Published var updateCount: Int = 0
-    
+
     @Published var errorLog: [ErrorLogItem] = []
     @Published var showErrorLog: Bool = false
     @Published var searchText: String = ""
-    
+    /// Message shown in an alert (refused folder pair, copy summary, bad drop).
+    @Published var alertMessage: String?
+
     @Published var shouldAutoPromptForDest: Bool = false
-    
+
     let settings: AppSettings
-    
+
     private var cancellables = Set<AnyCancellable>()
-    
+    private var lastSettingsHash: Int = 0
+    /// Incremented on every scan or folder change; results from older scans are dropped.
+    private var scanGeneration = 0
+    /// Folders the current `sourceFiles` were scanned from.
+    private var scannedSource: URL?
+    private var scannedDest: URL?
+    private var scanErrorLog: [ErrorLogItem] = []
+    /// A scan requested while copying runs when the copy finishes.
+    private var needsRescan = false
+
     init(settings: AppSettings, launchSource: URL? = nil, launchDest: URL? = nil) {
         self.settings = settings
-        
+
         if let launchSource = launchSource {
             self.sourcePath = launchSource
-            // If checking "source only" logic for launch
             if launchDest == nil {
                 self.shouldAutoPromptForDest = true
             }
         } else if let sourcePathStr = UserDefaults.standard.string(forKey: "lastSourcePath") {
-            self.sourcePath = resolveExistingPath(sourcePathStr)
+            self.sourcePath = existingFolder(sourcePathStr)
         }
-        
+
         if let launchDest = launchDest {
             self.destPath = launchDest
         } else if let destPathStr = UserDefaults.standard.string(forKey: "lastDestPath") {
-            self.destPath = resolveExistingPath(destPathStr)
+            self.destPath = existingFolder(destPathStr)
         }
-        
-        // Auto-scan logic
+
+        lastSettingsHash = scanSettingsHash()
         if launchSource != nil && launchDest != nil {
             self.scan()
         }
-        
-        // Real-time updates
-        // Real-time updates
-        // We observe all settings EXCEPT preserveAttributes for auto-scan.
-        // preserveAttributes only affects the copy action, not the scan comparison.
+
+        // preserveAttributes only affects the copy, so it does not trigger a re-scan.
         settings.objectWillChange
             .debounce(for: .milliseconds(100), scheduler: RunLoop.main)
             .sink { [weak self] _ in
@@ -65,97 +73,82 @@ class MainViewModel: ObservableObject {
             }
             .store(in: &cancellables)
     }
-    
-    private var lastSettingsHash: Int = 0
-    
-    private func resolveExistingPath(_ pathStr: String) -> URL? {
-        let fileManager = FileManager.default
-        var url = URL(fileURLWithPath: pathStr)
-        
-        if pathStr.isEmpty { return nil }
-        
-        // Loop until we find an existing directory
-        while true {
-            var isDir: ObjCBool = false
-            if fileManager.fileExists(atPath: url.path, isDirectory: &isDir) {
-                if isDir.boolValue {
-                    return url
-                }
-                // If it's a file, return parent
-                return url.deletingLastPathComponent()
-            }
-            
-            // If we are at root and it doesn't exist (unlikely), break
-            if url.path == "/" {
-                break
-            }
-            
-            // Go up
-            let parent = url.deletingLastPathComponent()
-            if parent.path == url.path { break } // Safety
-            url = parent
-        }
-        return nil
+
+    /// A saved folder is restored only if it still exists. Falling back to a parent folder
+    /// would silently copy into the wrong place.
+    private func existingFolder(_ pathStr: String) -> URL? {
+        var isDir: ObjCBool = false
+        guard !pathStr.isEmpty,
+              FileManager.default.fileExists(atPath: pathStr, isDirectory: &isDir), isDir.boolValue else { return nil }
+        return URL(fileURLWithPath: pathStr)
     }
-    
-    private func handleSettingsChange() {
-        // Calculate hash of scan-affecting settings
+
+    private func scanSettingsHash() -> Int {
         var hasher = Hasher()
         hasher.combine(settings.overwriteRule)
         hasher.combine(settings.copyHiddenFiles)
         hasher.combine(settings.recursiveScan)
         hasher.combine(settings.compareByHash)
-        let newHash = hasher.finalize()
-        
+        return hasher.finalize()
+    }
+
+    private func handleSettingsChange() {
+        let newHash = scanSettingsHash()
         if newHash != lastSettingsHash {
             lastSettingsHash = newHash
-            print("Scan-affecting settings changed, re-scanning...")
             scan()
         } else {
-            print("Settings changed but scan not required (likely preserveAttributes)")
             // Force UI update so views can react to setting change (e.g. date preview)
             self.objectWillChange.send()
         }
     }
-    
+
     enum SortOption {
         case name, date, size
     }
-    
+
     struct DisplayItem: Identifiable {
         var id: UUID { file.id }
         let file: FileItem
         let depth: Int
     }
-    
+
     @Published var sortOption: SortOption = .name
     @Published var sortAscending: Bool = true
-    @Published var excludedFileIds: Set<UUID> = []
+    /// Items that will be copied. Unknown IDs are unselected, so stale state never selects anything.
+    @Published var selectedFileIds: Set<UUID> = []
+    /// Files the user ticked individually: copied even when the comparison says "skip".
+    @Published var forcedFileIds: Set<UUID> = []
     @Published var expandedFolderPaths: Set<URL> = []
-    
+    @Published var parentMap: [UUID: UUID] = [:] // Child ID -> Parent ID
+
+    var canStartCopy: Bool {
+        !isScanning && !isCopying && scannedSource != nil && scannedSource == sourcePath && scannedDest == destPath
+    }
+
+    var errorCount: Int {
+        comparisonResults.values.filter { $0 == .error }.count
+    }
+
     var flatFiles: [DisplayItem] {
         let sorted = sortItems(sourceFiles) // Sort top level
         return flatten(items: sorted, depth: 0)
     }
-    
+
     private func flatten(items: [FileItem], depth: Int) -> [DisplayItem] {
         var result: [DisplayItem] = []
         for item in items {
-            // Filter check
             if !searchText.isEmpty && !itemMatches(item, query: searchText) {
                 continue
             }
-            
             result.append(DisplayItem(file: item, depth: depth))
-            
             if item.isDirectory && expandedFolderPaths.contains(item.url), let children = item.children {
-                let sortedChildren = sortItems(children)
-                result.append(contentsOf: flatten(items: sortedChildren, depth: depth + 1))
+                result.append(contentsOf: flatten(items: sortItems(children), depth: depth + 1))
             }
         }
         return result
     }
-    
+
     private func itemMatches(_ item: FileItem, query: String) -> Bool {
         if item.name.localizedCaseInsensitiveContains(query) { return true }
         if let children = item.children {
@@ -163,7 +156,7 @@ class MainViewModel: ObservableObject {
         }
         return false
     }
-    
+
     func toggleExpand(_ item: FileItem) {
         if expandedFolderPaths.contains(item.url) {
             expandedFolderPaths.remove(item.url)
@@ -171,79 +164,36 @@ class MainViewModel: ObservableObject {
             expandedFolderPaths.insert(item.url)
         }
     }
-    
+
     func toggleExpandAll() {
         if expandedFolderPaths.isEmpty {
-            // Expand All
             var allPaths: Set<URL> = []
             func collect(_ items: [FileItem]) {
-                for item in items {
-                    if item.isDirectory {
-                        allPaths.insert(item.url)
-                        if let children = item.children {
-                            collect(children)
-                        }
+                for item in items where item.isDirectory {
+                    allPaths.insert(item.url)
+                    if let children = item.children {
+                        collect(children)
                     }
                 }
             }
             collect(sourceFiles)
             expandedFolderPaths = allPaths
         } else {
-            // Collapse All
             expandedFolderPaths.removeAll()
         }
     }
-    
+
     func toggleSelectAll() {
-        let allCandidates = getAllFiles(sourceFiles)
-        
-        // Identify actual copy targets
-        let copyTargets = allCandidates.filter { item in
-            if let status = comparisonResults[item.id] {
-                return status == .add || status == .update
-            }
-            return false
-        }
-        
-        // Check if all copy targets are currently selected
-        let allTargetsSelected = copyTargets.allSatisfy { !excludedFileIds.contains($0.id) }
-        
-        if allTargetsSelected && !copyTargets.isEmpty {
-            // Deselect All
-            for item in allCandidates {
-                excludedFileIds.insert(item.id)
-            }
+        guard !isCopying else { return }
+        let smart = SyncLogic.smartSelection(items: sourceFiles, results: comparisonResults)
+        if !smart.isEmpty && smart.isSubset(of: selectedFileIds) {
+            selectedFileIds = [] // Deselect All
         } else {
-            // Smart Select (Select only copy targets)
-            var newExcluded: Set<UUID> = []
-            for item in allCandidates {
-                newExcluded.insert(item.id)
-            }
-            
-            for item in copyTargets {
-                newExcluded.remove(item.id)
-                // Include ancestors
-                var currentId = item.id
-                while let parentId = parentMap[currentId] {
-                    newExcluded.remove(parentId)
-                    currentId = parentId
-                }
-            }
-            excludedFileIds = newExcluded
+            selectedFileIds = smart // Smart Select
         }
+        forcedFileIds = []
     }
-    
-    private func getAllFiles(_ items: [FileItem]) -> [FileItem] {
-        var result: [FileItem] = []
-        for item in items {
-            result.append(item)
-            if let children = item.children {
-                result.append(contentsOf: getAllFiles(children))
-            }
-        }
-        return result
-    }
-    
+
     private func sortItems(_ items: [FileItem]) -> [FileItem] {
         return items.sorted { lhs, rhs in
             let result: Bool
@@ -258,68 +208,54 @@ class MainViewModel: ObservableObject {
             return sortAscending ? result : !result
         }
     }
-    
+
     func toggleSelection(for item: FileItem) {
-        let isSelected = !excludedFileIds.contains(item.id)
-        let shouldSelect = !isSelected // Toggle
-        
-        setSelection(for: item, selected: shouldSelect)
-        
-        // Sync Parent
-        if shouldSelect {
-            // If we selected a child, we MUST select all its ancestors
-            selectAncestors(of: item)
+        guard !isCopying else { return }
+        if selectedFileIds.contains(item.id) {
+            deselect(item)
+            return
         }
-    }
-    
-    private func setSelection(for item: FileItem, selected: Bool) {
-        if selected {
-            excludedFileIds.remove(item.id)
-        } else {
-            excludedFileIds.insert(item.id)
-        }
-        
+        selectedFileIds.insert(item.id)
         if let children = item.children {
-            for child in children {
-                setSelection(for: child, selected: selected)
-            }
+            // Ticking a folder selects only what needs copying inside it; it never forces overwrites.
+            selectedFileIds.formUnion(SyncLogic.smartSelection(items: children, results: comparisonResults))
+        } else if !item.isDirectory {
+            // Ticking a single file forces it, even if the comparison says "skip".
+            forcedFileIds.insert(item.id)
         }
-    }
-    
-    @Published var parentMap: [UUID: UUID] = [:] // Child ID -> Parent ID
-    
-    private func buildParentMap(items: [FileItem], parentId: UUID? = nil) {
-        for item in items {
-            if let parentId = parentId {
-                parentMap[item.id] = parentId
-            }
-            if let children = item.children {
-                buildParentMap(items: children, parentId: item.id)
-            }
-        }
-    }
-    
-    private func selectAncestors(of item: FileItem) {
+        // A selected child needs its ancestors.
         var currentId = item.id
         while let parentId = parentMap[currentId] {
-            if excludedFileIds.contains(parentId) {
-                excludedFileIds.remove(parentId)
-            }
+            selectedFileIds.insert(parentId)
             currentId = parentId
         }
     }
-    
-    func isSelected(_ id: UUID) -> Bool {
-        return !excludedFileIds.contains(id)
+
+    private func deselect(_ item: FileItem) {
+        selectedFileIds.remove(item.id)
+        forcedFileIds.remove(item.id)
+        item.children?.forEach(deselect)
     }
-    
-    private var totalBytesToCopy: Int64 = 0
-    private var processedBytes: Int64 = 0
-    private var startTime: Date?
-    
+
+    nonisolated private func buildParentMap(items: [FileItem], parentId: UUID? = nil, into map: inout [UUID: UUID]) {
+        for item in items {
+            if let parentId = parentId {
+                map[item.id] = parentId
+            }
+            if let children = item.children {
+                buildParentMap(items: children, parentId: item.id, into: &map)
+            }
+        }
+    }
+
+    func isSelected(_ id: UUID) -> Bool {
+        return selectedFileIds.contains(id)
+    }
+
     private var isSelectingDest: Bool = false
-    
+
     func selectSource() {
+        guard !isCopying else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
@@ -333,11 +269,11 @@ class MainViewModel: ObservableObject {
             scan()
         }
     }
-    
+
     func selectDest() {
-        guard !isSelectingDest else { return }
+        guard !isSelectingDest, !isCopying else { return }
         isSelectingDest = true
-        
+
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
@@ -346,280 +282,266 @@ class MainViewModel: ObservableObject {
         if let dest = destPath {
             panel.directoryURL = dest
         }
-        
-        // Use beginSheet or simple runModal, but handle flag reset
-        let response = panel.runModal()
-        
-        if response == .OK {
+
+        if panel.runModal() == .OK {
             self.destPath = panel.url
             scan()
         }
-        
+
         // Reset flag after a short delay to prevent bounce
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             self.isSelectingDest = false
         }
     }
-    
+
+    /// Handles a folder dropped on a header button or a pane.
+    func acceptDrop(_ providers: [NSItemProvider], isSource: Bool) -> Bool {
+        guard !isCopying, let provider = providers.first else { return false }
+        _ = provider.loadObject(ofClass: URL.self) { url, error in
+            DispatchQueue.main.async {
+                guard !self.isCopying else { return }
+                var isDir: ObjCBool = false
+                guard let url = url, FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
+                    self.alertMessage = error.map { "Could not read the dropped item: \($0.localizedDescription)" }
+                        ?? "Please drop a folder."
+                    return
+                }
+                if isSource {
+                    self.sourcePath = url
+                } else {
+                    self.destPath = url
+                }
+                self.scan()
+            }
+        }
+        return true
+    }
+
+    private func invalidateScan() {
+        scanGeneration += 1
+        scannedSource = nil
+        scannedDest = nil
+        isScanning = false
+        sourceFiles = []
+        comparisonResults = [:]
+        destFileOverrides = [:]
+        selectedFileIds = []
+        forcedFileIds = []
+        parentMap = [:]
+        sourceFilesCount = 0
+        destFilesCount = 0
+        addCount = 0
+        updateCount = 0
+        scanErrorLog = []
+        errorLog = []
+    }
+
     func scan() {
         guard let source = sourcePath, let dest = destPath else { return }
-        
-        // Save paths
+        if isCopying {
+            needsRescan = true
+            return
+        }
+        if let message = SyncLogic.overlapMessage(source: source, dest: dest) {
+            invalidateScan()
+            alertMessage = message
+            return
+        }
+
         UserDefaults.standard.set(source.path, forKey: "lastSourcePath")
         UserDefaults.standard.set(dest.path, forKey: "lastDestPath")
-        
+
+        scanGeneration += 1
+        let generation = scanGeneration
+        // Snapshot settings on the main thread; the background work never reads them.
+        let includeHidden = settings.copyHiddenFiles
+        let rule = settings.overwriteRule
+        let compareByHash = settings.compareByHash
+        let recursive = settings.recursiveScan
+
         isScanning = true
         DispatchQueue.global(qos: .userInitiated).async {
-            // Stage 1: Scan Source
-            let items = FileScanner.scan(path: source, includeHidden: self.settings.copyHiddenFiles, recursive: true)
-            let destItems = FileScanner.scan(path: dest, includeHidden: self.settings.copyHiddenFiles, recursive: true)
-            
-            DispatchQueue.main.async {
-                self.sourceFiles = items
-                self.sourceFilesCount = self.countFiles(items)
-                self.destFilesCount = self.countFiles(destItems)
-                
-                self.parentMap = [:]
-                self.buildParentMap(items: items)
-                self.comparisonResults = [:] // Clear previous results
-                self.destFileOverrides = [:] // Clear previous overrides
-            }
-            
-            // Stage 2: Compare
-            var results: [UUID: ComparisonStatus] = [:]
-            self.compareRecursively(items: items, sourceRoot: source, destRoot: dest, results: &results)
-            
-            // Smart Selection
-            var excluded: Set<UUID> = []
-            self.calculateSmartSelection(items: items, results: results, excluded: &excluded)
-            
-            DispatchQueue.main.async {
-                // Calculate Stats (Add/Update)
-                var add = 0
-                var update = 0
-                for status in results.values {
-                    if status == .add { add += 1 }
-                    else if status == .update { update += 1 }
-                }
+            let sourceScan = FileScanner.scan(root: source, includeHidden: includeHidden)
+            let destScan = FileScanner.scan(root: dest, includeHidden: includeHidden)
+            let caseSensitive = (try? dest.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?
+                .volumeSupportsCaseSensitiveNames ?? false
+            let comparison = SyncLogic.compareTree(items: sourceScan.items, destRoot: dest, rule: rule,
+                                                   compareByHash: compareByHash, recursive: recursive,
+                                                   destIsCaseSensitive: caseSensitive)
+            let selected = SyncLogic.smartSelection(items: sourceScan.items, results: comparison.results)
+            var parents: [UUID: UUID] = [:]
+            self.buildParentMap(items: sourceScan.items, into: &parents)
+            let sourceCount = self.countFiles(sourceScan.items)
+            let destCount = self.countFiles(destScan.items)
+            let add = comparison.results.values.filter { $0 == .add }.count
+            let update = comparison.results.values.filter { $0 == .update }.count
+            let errors = sourceScan.errors + destScan.errors + comparison.errors
 
-                self.comparisonResults = results
-                self.excludedFileIds = excluded
+            DispatchQueue.main.async {
+                // A newer scan or a folder change has superseded this one.
+                guard generation == self.scanGeneration else { return }
+                self.sourceFiles = sourceScan.items
+                self.comparisonResults = comparison.results
+                self.destFileOverrides = [:]
+                self.selectedFileIds = selected
+                self.forcedFileIds = []
+                self.parentMap = parents
+                self.sourceFilesCount = sourceCount
+                self.destFilesCount = destCount
                 self.addCount = add
                 self.updateCount = update
+                self.scanErrorLog = errors
+                self.errorLog = errors
+                self.scannedSource = source
+                self.scannedDest = dest
                 self.isScanning = false
+                errors.forEach { Logger.shared.error("Scan: \($0.message) \($0.fileURL?.path ?? "")") }
             }
         }
     }
-    
-    private func countFiles(_ items: [FileItem]) -> Int {
-        var count = 0
-        for item in items {
-            count += 1
-            if let children = item.children {
-                count += self.countFiles(children)
-            }
-        }
-        return count
+
+    nonisolated private func countFiles(_ items: [FileItem]) -> Int {
+        items.reduce(0) { $0 + 1 + countFiles($1.children ?? []) }
     }
-    
-    @discardableResult
-    private func calculateSmartSelection(items: [FileItem], results: [UUID: ComparisonStatus], excluded: inout Set<UUID>) -> Bool {
-        var hasIncludedItem = false
-        
-        for item in items {
-            var isIncluded = false
-            
-            // Check children first
-            if let children = item.children {
-                let childrenIncluded = calculateSmartSelection(items: children, results: results, excluded: &excluded)
-                if childrenIncluded {
-                    isIncluded = true
-                }
-            }
-            
-            // Check self
-            if let status = results[item.id] {
-                if status == .add || status == .update {
-                    isIncluded = true
-                }
-            }
-            
-            if isIncluded {
-                hasIncludedItem = true
-            } else {
-                excluded.insert(item.id)
-            }
-        }
-        
-        return hasIncludedItem
-    }
-    
-    @discardableResult
-    private func compareRecursively(items: [FileItem], sourceRoot: URL, destRoot: URL, results: inout [UUID: ComparisonStatus]) -> Bool {
-        let sourcePath = sourceRoot.standardized.path
-        let destPath = destRoot.standardized.path
-        var hasChanges = false
-        
-        for item in items {
-            let itemPath = item.url.standardized.path
-            var relativePath = itemPath.replacingOccurrences(of: sourcePath, with: "")
-            if relativePath.hasPrefix("/") {
-                relativePath.removeFirst()
-            }
-            
-            let destItemURL = URL(fileURLWithPath: destPath).appendingPathComponent(relativePath)
-            
-            var status = DateComparator.compare(source: item, destPath: destItemURL, rule: self.settings.overwriteRule, compareByHash: self.settings.compareByHash)
-            
-            var childHasChanges = false
-            if let children = item.children {
-                if self.settings.recursiveScan {
-                    childHasChanges = compareRecursively(items: children, sourceRoot: sourceRoot, destRoot: destRoot, results: &results)
-                }
-            }
-            
-            // If the folder itself doesn't need copy (.skip), but children do, mark the folder as .update so the user sees it.
-            if item.isDirectory && status == .skip && childHasChanges {
-                status = .update
-            }
-            
-            results[item.id] = status
-            
-            if status == .add || status == .update {
-                hasChanges = true
-            }
-        }
-        return hasChanges
-    }
-    
+
     func startCopy() {
-        guard !isCopying else { return }
+        guard canStartCopy, let sourceRoot = scannedSource, let destRoot = scannedDest else { return }
+        if let message = SyncLogic.overlapMessage(source: sourceRoot, dest: destRoot) {
+            alertMessage = message
+            return
+        }
+
+        // Snapshot everything the copy uses, so changes during the copy cannot alter it.
+        let preserveAttributes = settings.preserveAttributes
+        let rule = settings.overwriteRule
+        let compareByHash = settings.compareByHash
+        let copyList = getCopyList(items: sourceFiles)
+        let forced = forcedFileIds
+        let total = Double(copyList.count)
+        let totalBytes = copyList.reduce(Int64(0)) { $0 + $1.size }
+        let startTime = Date()
+
         isCopying = true
         progress = 0.0
         transferSpeed = 0.0
         timeRemaining = 0.0
-        processedBytes = 0
-        startTime = Date()
-        errorLog.removeAll()
-        
-        let copyList = getCopyList(items: sourceFiles)
-        let total = Double(copyList.count)
-        
-        totalBytesToCopy = copyList.reduce(0) { $0 + $1.size }
-        
-        var current = 0.0
-        
+        errorLog = scanErrorLog
+
         DispatchQueue.global(qos: .userInitiated).async {
-            guard let sourceRoot = self.sourcePath, let destRoot = self.destPath else { return }
-            
-            for item in copyList {
-                DispatchQueue.main.async {
-                    self.currentFile = item.name
-                }
-                
-                let sourcePath = sourceRoot.resolvingSymlinksInPath().path
-                let itemPath = item.url.resolvingSymlinksInPath().path
-                let relativePath = itemPath.replacingOccurrences(of: sourcePath, with: "")
-                let safeRelativePath = relativePath.hasPrefix("/") ? String(relativePath.dropFirst()) : relativePath
-                let destItemURL = destRoot.appendingPathComponent(safeRelativePath)
-                
-                let status = DateComparator.compare(source: item, destPath: destItemURL, rule: self.settings.overwriteRule, compareByHash: self.settings.compareByHash)
-                
-                DispatchQueue.main.async {
-                    self.comparisonResults[item.id] = status
-                }
-                
-                do {
-                    if item.isDirectory {
-                        try FileManager.default.createDirectory(at: destItemURL, withIntermediateDirectories: true, attributes: nil)
-                    } else {
-                        try CopyManager.copy(source: item.url, dest: destItemURL, preserveAttributes: self.settings.preserveAttributes)
-                    }
-                    
-                    DispatchQueue.main.async {
-                        self.comparisonResults[item.id] = .done
-                        if status == .add { self.addCount = max(0, self.addCount - 1) }
-                        if status == .update { self.updateCount = max(0, self.updateCount - 1) }
-                        if status == .add { self.destFilesCount += 1 }
-                        
-                        // If we didn't preserve attributes, the file on disk has "now" as date.
-                        // We create an override item to reflect this in the UI.
-                        if !self.settings.preserveAttributes {
-                            let now = Date()
-                            // Create a dummy item representing the destination file
-                            let overriddenItem = FileItem(url: destItemURL, isDirectory: item.isDirectory, modificationDate: now, size: item.size)
-                            self.destFileOverrides[item.id] = overriddenItem
+            var copied = 0, failed = 0, skipped = 0
+            var processedBytes: Int64 = 0
+
+            func record(_ message: String, _ item: FileItem) {
+                Logger.shared.error("\(message): \(item.url.path)")
+                let entry = ErrorLogItem(date: Date(), message: message, fileURL: item.url)
+                DispatchQueue.main.async { self.errorLog.append(entry) }
+            }
+
+            for (index, item) in copyList.enumerated() {
+                DispatchQueue.main.async { self.currentFile = item.name }
+
+                let destItemURL = SyncLogic.destURL(for: item, destRoot: destRoot)
+                let result = DateComparator.compare(source: item, destPath: destItemURL, rule: rule, compareByHash: compareByHash)
+                var finalStatus = result.status
+
+                if result.status == .error {
+                    failed += 1
+                    record(result.message ?? "Cannot compare", item)
+                } else if item.isDirectory {
+                    if result.status == .add {
+                        do {
+                            try FileManager.default.createDirectory(at: destItemURL, withIntermediateDirectories: true, attributes: nil)
+                            finalStatus = .done
+                        } catch {
+                            failed += 1
+                            finalStatus = .error
+                            record("Failed to create folder: \(error.localizedDescription)", item)
                         }
                     }
-                } catch {
-                    print("Copy error: \(error)")
-                    Logger.shared.error("Failed to copy \(item.name): \(error.localizedDescription)")
-                    let logItem = ErrorLogItem(date: Date(), message: error.localizedDescription, fileURL: item.url)
-                    DispatchQueue.main.async {
-                        self.comparisonResults[item.id] = .error
-                        self.errorLog.append(logItem)
+                } else if !SyncLogic.shouldCopy(status: result.status, forced: forced.contains(item.id)) {
+                    skipped += 1
+                } else {
+                    do {
+                        let datesApplied = try CopyManager.copy(source: item.url, dest: destItemURL, kind: item.kind,
+                                                                preserveAttributes: preserveAttributes)
+                        copied += 1
+                        finalStatus = .done
+                        if !datesApplied {
+                            record("Copied, but file dates could not be set", item)
+                        }
+                    } catch {
+                        failed += 1
+                        finalStatus = .error
+                        record("Failed to copy: \(error.localizedDescription)", item)
                     }
                 }
-                
-                self.processedBytes += item.size
-                current += 1
-                
-                let now = Date()
-                let timeElapsed = now.timeIntervalSince(self.startTime ?? now)
-                
+
+                processedBytes += item.size
+                let fraction = Double(index + 1) / total
+                let bytesDone = processedBytes
+                let elapsed = Date().timeIntervalSince(startTime)
+                let status = finalStatus
+                let compared = result.status
+
                 DispatchQueue.main.async {
-                    self.progress = current / total
-                    if timeElapsed > 0.5 {
-                        let bytesPerSec = Double(self.processedBytes) / timeElapsed
+                    self.comparisonResults[item.id] = status
+                    if status == .done {
+                        if compared == .add {
+                            self.addCount = max(0, self.addCount - 1)
+                            self.destFilesCount += 1
+                        }
+                        if compared == .update { self.updateCount = max(0, self.updateCount - 1) }
+                        // Without preserved attributes the copy is dated "now"; reflect that in the UI.
+                        if !preserveAttributes && !item.isDirectory {
+                            self.destFileOverrides[item.id] = FileItem(url: destItemURL, isDirectory: false,
+                                                                       modificationDate: Date(), size: item.size)
+                        }
+                    }
+                    self.progress = fraction
+                    if elapsed > 0.5 {
+                        let bytesPerSec = Double(bytesDone) / elapsed
                         self.transferSpeed = bytesPerSec / 1024 / 1024 // MB/s
                         if bytesPerSec > 0 {
-                            let remainingBytes = Double(self.totalBytesToCopy - self.processedBytes)
-                            self.timeRemaining = remainingBytes / bytesPerSec
+                            self.timeRemaining = Double(totalBytes - bytesDone) / bytesPerSec
                         }
                     }
                 }
             }
-            
+
+            // Writing into a folder changes its date, so folder dates are restored after all children.
+            if preserveAttributes {
+                for item in copyList where item.isDirectory {
+                    let destItemURL = SyncLogic.destURL(for: item, destRoot: destRoot)
+                    guard (try? FileScanner.kind(at: destItemURL)) == .directory else { continue }
+                    do {
+                        try CopyManager.copyAttributes(source: item.url, dest: destItemURL)
+                    } catch {
+                        record("Could not restore folder dates: \(error.localizedDescription)", item)
+                    }
+                }
+            }
+
             DispatchQueue.main.async {
                 self.isCopying = false
                 self.currentFile = "Done"
                 self.transferSpeed = 0.0
                 self.timeRemaining = 0.0
-            }
-            
-            // Post-Processing: Restore Directory Attributes
-            // Writing files into directories updates the directory's modification date.
-            // We must re-apply the source attributes to directories after all their children are written.
-            if self.settings.preserveAttributes {
-                let directories = copyList.filter { $0.isDirectory }
-                for item in directories {
-                    // Re-calculate paths as done in the loop
-                    let sourcePath = sourceRoot.resolvingSymlinksInPath().path
-                    let itemPath = item.url.resolvingSymlinksInPath().path
-                    let relativePath = itemPath.replacingOccurrences(of: sourcePath, with: "")
-                    let safeRelativePath = relativePath.hasPrefix("/") ? String(relativePath.dropFirst()) : relativePath
-                    let destItemURL = destRoot.appendingPathComponent(safeRelativePath)
-                    
-                    do {
-                        try CopyManager.copyAttributes(source: item.url, dest: destItemURL)
-                    } catch {
-                        print("Failed to restore attributes for directory \(item.name): \(error)")
-                    }
+                var summary = "Copy finished: \(copied) copied, \(failed) failed, \(skipped) skipped."
+                if failed > 0 { summary += " See the issue log for details." }
+                self.alertMessage = summary
+                if self.needsRescan {
+                    self.needsRescan = false
+                    self.scan()
                 }
             }
         }
     }
-    
+
+    /// Selected items in tree order (folders before their contents).
     private func getCopyList(items: [FileItem]) -> [FileItem] {
         var list: [FileItem] = []
-        for item in items {
-            if excludedFileIds.contains(item.id) { continue }
-            
-            // Logic Change for v3.0: 
-            // If the item is manually selected (not excluded), we force it to be copied 
-            // regardless of comparison status (e.g. even if .skip/identical).
+        for item in items where selectedFileIds.contains(item.id) {
             list.append(item)
-            
             if let children = item.children {
                 list.append(contentsOf: getCopyList(items: children))
             }
